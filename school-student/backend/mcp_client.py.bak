@@ -1,0 +1,188 @@
+"""
+MCP 客户端 — 连接校园端 MCP Server
+支持登录认证、token 传递、用户会话管理
+"""
+import httpx
+import json
+import logging
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+
+class CampusMCPClient:
+    """校园端 MCP 客户端封装"""
+
+    def __init__(self, server_url: str = "http://localhost:8001"):
+        self.server_url = server_url
+        self.session_id: Optional[str] = None
+        # 当前登录用户信息
+        self.current_student_id: Optional[str] = None
+        self.current_token: Optional[str] = None
+        self.current_name: Optional[str] = None
+
+    async def connect(self) -> bool:
+        """建立 SSE 连接获取 session_id"""
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                async with client.stream("GET", f"{self.server_url}/sse") as resp:
+                    async for line in resp.aiter_lines():
+                        # MCP SSE 格式: event: endpoint / data: /messages/?session_id=XXXX
+                        if line.startswith("data: /messages/"):
+                            from urllib.parse import parse_qs, urlparse
+                            url = line[6:]
+                            parsed = urlparse(url)
+                            params = parse_qs(parsed.query)
+                            if "session_id" in params:
+                                self.session_id = params["session_id"][0]
+                                logger.info(f"MCP 连接成功, session: {self.session_id}")
+                                return True
+        except Exception as e:
+            logger.error(f"MCP 连接失败: {e}")
+        return False
+
+    async def call_tool(self, tool_name: str, args: dict) -> dict:
+        """调用 MCP 工具，自动附加当前用户 token（如果有）"""
+        if not self.session_id:
+            raise RuntimeError("MCP 未连接，请先调用 connect()")
+
+        # 自动附加当前登录用户信息
+        full_args = dict(args)
+        if self.current_student_id and "student_id" not in full_args:
+            full_args["student_id"] = self.current_student_id
+        if self.current_token:
+            full_args["_token"] = self.current_token
+
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": full_args},
+        }
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                f"{self.server_url}/messages/?session_id={self.session_id}",
+                json=payload,
+            )
+            return resp.json()
+
+    # ─── 用户认证 ───
+
+    def set_user(self, student_id: str, token: str, name: str = ""):
+        """设置当前登录用户，后续所有 MCP 调用自动附带用户上下文"""
+        self.current_student_id = student_id
+        self.current_token = token
+        self.current_name = name
+        logger.info(f"MCP 用户已设置: {name}({student_id})")
+
+    def clear_user(self):
+        """清除当前用户（退出登录）"""
+        self.current_student_id = None
+        self.current_token = None
+        self.current_name = None
+        logger.info("MCP 用户已清除")
+
+    @property
+    def is_authenticated(self) -> bool:
+        return self.current_token is not None and self.current_student_id is not None
+
+    async def call_login(self, account: str, password: str) -> dict:
+        """学生登录（不依赖 set_user，返回原始结果）"""
+        return await self.call_tool("student_login", {
+            "account": account, "password": password
+        })
+
+    async def call_register(self, phone: str, password: str, name: str, class_id: int) -> dict:
+        """学生注册"""
+        return await self.call_tool("student_register", {
+            "phone": phone, "password": password, "name": name, "class_id": class_id
+        })
+
+    async def get_class_list(self) -> dict:
+        """获取班级列表（注册用）"""
+        return await self.call_tool("get_class_list", {})
+
+    # ─── 学生信息 ───
+
+    async def get_student_info(self, student_id: str = "") -> dict:
+        """获取学生信息"""
+        return await self.call_tool("get_student_info", {"student_id": student_id or self.current_student_id or ""})
+
+    # ─── 课表 ───
+
+    async def get_schedule(self, student_id: str = "", day_of_week: int = None) -> dict:
+        """获取课表"""
+        args = {"student_id": student_id or self.current_student_id or ""}
+        if day_of_week is not None:
+            args["day_of_week"] = day_of_week
+        return await self.call_tool("get_schedule", args)
+
+    async def get_courses(self, student_id: str = "") -> dict:
+        """获取已选课程"""
+        return await self.call_tool("get_courses", {"student_id": student_id or self.current_student_id or ""})
+
+    # ─── 签到 ───
+
+    async def do_checkin(self, student_id: str = "", code: str = "") -> dict:
+        """签到"""
+        return await self.call_tool("do_checkin", {
+            "student_id": student_id or self.current_student_id or "", "code": code
+        })
+
+    async def get_checkin_records(self, student_id: str = "") -> dict:
+        """签到记录"""
+        return await self.call_tool("get_checkin_records", {"student_id": student_id or self.current_student_id or ""})
+
+    async def get_checkin_stats(self, student_id: str = "") -> dict:
+        """出勤统计"""
+        return await self.call_tool("get_checkin_stats", {"student_id": student_id or self.current_student_id or ""})
+
+    # ─── 作业 ───
+
+    async def get_pending_homeworks(self, student_id: str = "") -> dict:
+        """待交作业"""
+        return await self.call_tool("get_pending_homeworks", {"student_id": student_id or self.current_student_id or ""})
+
+    async def get_all_homeworks(self, student_id: str = "") -> dict:
+        """全部作业"""
+        return await self.call_tool("get_all_homeworks", {"student_id": student_id or self.current_student_id or ""})
+
+    async def get_homework_detail(self, homework_id: int, student_id: str = "") -> dict:
+        """作业详情"""
+        return await self.call_tool("get_homework_detail", {
+            "homework_id": homework_id, "student_id": student_id or self.current_student_id or ""
+        })
+
+    async def submit_homework(self, student_id: str = "", homework_id: int = 0, content: str = "") -> dict:
+        """提交作业"""
+        return await self.call_tool("submit_homework", {
+            "student_id": student_id or self.current_student_id or "",
+            "homework_id": homework_id, "content": content
+        })
+
+    async def get_homework_grades(self, student_id: str = "") -> dict:
+        """作业成绩"""
+        return await self.call_tool("get_homework_grades", {"student_id": student_id or self.current_student_id or ""})
+
+    # ─── 请假 ───
+
+    async def apply_leave(self, student_id: str = "", course_id: int = 0, reason: str = "") -> dict:
+        """请假"""
+        return await self.call_tool("apply_leave", {
+            "student_id": student_id or self.current_student_id or "",
+            "course_id": course_id, "reason": reason
+        })
+
+    # ─── 通知公告 ───
+
+    async def get_notifications(self, student_id: str = "") -> dict:
+        """获取通知"""
+        return await self.call_tool("get_notifications", {"student_id": student_id or self.current_student_id or ""})
+
+    async def get_announcements(self, student_id: str = "") -> dict:
+        """获取公告"""
+        return await self.call_tool("get_announcements", {"student_id": student_id or self.current_student_id or ""})
+
+
+# 全局单例
+mcp_client = CampusMCPClient()

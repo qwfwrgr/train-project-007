@@ -1,0 +1,20 @@
+/**
+ * 通知轮询 + Toast 推送（去重版）
+ * 每 3 秒轮询通知，每 10 秒轮询公告，后端已做去重
+ */
+
+import { getNotifications, getAnnouncements } from './mcp'
+
+let pollTimer: number | null = null
+let annPollTimer: number | null = null
+
+// Toast 类型 -> 图标映射
+const TOAST_ICONS: Record<string, string> = {
+  grade: "\ud83d\udcdd",
+  leave: "\ud83d\udccb",
+  announcement: "\ud83d\udce2",
+  notification: "\ud83d\udd14",
+}
+
+let toastQueue: any[] = []
+let isShowing = false
